@@ -2,8 +2,9 @@ from openpyxl import Workbook
 import glob
 import os
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
+
 
 class ConvertidorSISCONT:
     """Clase base para convertir TXT de SUNAT a Excel SISCONT"""
@@ -106,6 +107,99 @@ class ConvertidorSISCONT:
             return mes_fila == mes_esperado
         return True
     
+    def contar_filas_validas(self, lineas, mes_numero):
+        """Cuenta cuántas filas válidas tiene el archivo"""
+        contador = 0
+        for linea in lineas:
+            linea = linea.strip()
+            if not linea:
+                continue
+            
+            if (linea.startswith("Ruc|") or linea.startswith("RUC|") or
+                "Razon Social|" in linea or "Apellidos y Nombres" in linea):
+                continue
+            
+            columnas = linea.split("|")
+            if len(columnas) < 26:
+                continue
+            
+            # Valida que la fecha corresponda al mes esperado
+            fecha_emision = columnas[4].strip()
+            if self.validar_mes_fila(fecha_emision, mes_numero):
+                contador += 1
+        
+        return contador
+    
+    def extraer_fechas_ordenadas(self, lineas, mes_numero):
+        """Extrae todas las fechas válidas en formato YYYYMMDD ordenadas descendentemente"""
+        fechas = []
+        for linea in lineas:
+            linea = linea.strip()
+            if not linea:
+                continue
+            
+            if (linea.startswith("Ruc|") or linea.startswith("RUC|") or
+                "Razon Social|" in linea or "Apellidos y Nombres" in linea):
+                continue
+            
+            columnas = linea.split("|")
+            if len(columnas) < 26:
+                continue
+            
+            fecha_emision = columnas[4].strip()
+            if self.validar_mes_fila(fecha_emision, mes_numero) and "/" in fecha_emision:
+                partes = fecha_emision.split("/")
+                if len(partes) == 3:
+                    # Convierte DD/MM/YYYY a YYYYMMDD
+                    fecha_comparable = f"{partes[2]}{partes[1]}{partes[0]}"
+                    fechas.append(fecha_comparable)
+        
+        # Ordena descendentemente y retorna
+        return sorted(fechas, reverse=True)
+    
+    def seleccionar_mejor_archivo(self, archivos_duplicados):
+        """
+        Selecciona el mejor archivo entre duplicados
+        Criterio 1: Mayor cantidad de filas válidas
+        Criterio 2: Fechas más recientes (comparación en cascada)
+        """
+        if len(archivos_duplicados) == 1:
+            return archivos_duplicados[0], None
+        
+        # Ordena por cantidad de filas (descendente)
+        archivos_duplicados.sort(key=lambda x: x['cantidad_filas_validas'], reverse=True)
+        
+        # Verifica si el primero tiene más filas que el segundo
+        if archivos_duplicados[0]['cantidad_filas_validas'] > archivos_duplicados[1]['cantidad_filas_validas']:
+            return archivos_duplicados[0], "mayor cantidad de datos"
+        
+        # Si tienen la misma cantidad, comparar fechas
+        mejor = archivos_duplicados[0]
+        razon = None
+        
+        for i in range(1, len(archivos_duplicados)):
+            candidato = archivos_duplicados[i]
+            
+            # Si tienen distinta cantidad, ya está decidido
+            if mejor['cantidad_filas_validas'] != candidato['cantidad_filas_validas']:
+                break
+            
+            # Comparar fechas en cascada
+            fechas_mejor = mejor['fechas_ordenadas']
+            fechas_candidato = candidato['fechas_ordenadas']
+            
+            # Compara fecha por fecha
+            for j in range(min(len(fechas_mejor), len(fechas_candidato))):
+                if fechas_candidato[j] > fechas_mejor[j]:
+                    mejor = candidato
+                    razon = "fechas más recientes"
+                    break
+                elif fechas_candidato[j] < fechas_mejor[j]:
+                    razon = "fechas más recientes"
+                    break
+        
+        return mejor, razon if razon else "primer archivo (empate total)"
+    
     def buscar_archivos_zip(self):
         """Busca archivos .zip y los prepara para procesamiento"""
         archivos_zip = glob.glob("*.zip")
@@ -154,6 +248,10 @@ class ConvertidorSISCONT:
                     # Crea identificador único
                     identificador = f"{empresa}-{mes}-{tipo}"
                     
+                    # NUEVO: Calcula cantidad de filas válidas y fechas ordenadas
+                    cantidad_filas = self.contar_filas_validas(lineas[1:], mes_numero)
+                    fechas_ordenadas = self.extraer_fechas_ordenadas(lineas[1:], mes_numero)
+                    
                     archivos_procesados.append({
                         'zip': archivo_zip,
                         'tipo': tipo,
@@ -161,10 +259,12 @@ class ConvertidorSISCONT:
                         'mes_numero': mes_numero,
                         'empresa': empresa,
                         'identificador': identificador,
-                        'lineas': lineas
+                        'lineas': lineas,
+                        'cantidad_filas_validas': cantidad_filas,
+                        'fechas_ordenadas': fechas_ordenadas
                     })
                     
-                    print(f"📄 {archivo_zip} → {identificador}")
+                    print(f"📄 {archivo_zip} → {identificador} ({cantidad_filas} registros)")
                     
             except Exception as e:
                 print(f"❌ Error procesando {archivo_zip}: {str(e)}")
@@ -251,15 +351,40 @@ class ConvertidorSISCONT:
         
         print(f"\n🔄 Procesando {len(archivos)} archivo(s)...\n")
         
-        # Control de duplicados
-        archivos_generados = set()
-        
+        # NUEVO: Agrupar por identificador
+        grupos = defaultdict(list)
         for info in archivos:
-            # Verifica duplicados
-            if info['identificador'] in archivos_generados:
-                print(f"⚠ Duplicado detectado: {info['identificador']}.xlsx (se mantiene el primero)")
-                continue
-            
+            grupos[info['identificador']].append(info)
+        
+        # Procesar cada grupo
+        archivos_a_procesar = []
+        
+        for identificador, lista_archivos in grupos.items():
+            if len(lista_archivos) == 1:
+                # Solo un archivo, procesar directo
+                archivos_a_procesar.append(lista_archivos[0])
+            else:
+                # Múltiples archivos duplicados
+                print(f"⚠ Duplicados detectados para: {identificador}")
+                
+                for archivo in lista_archivos:
+                    fecha_mas_reciente = archivo['fechas_ordenadas'][0] if archivo['fechas_ordenadas'] else "sin fechas"
+                    # Convierte YYYYMMDD a DD/MM/YYYY para mostrar
+                    if fecha_mas_reciente != "sin fechas":
+                        fecha_mostrar = f"{fecha_mas_reciente[6:8]}/{fecha_mas_reciente[4:6]}/{fecha_mas_reciente[0:4]}"
+                    else:
+                        fecha_mostrar = fecha_mas_reciente
+                    
+                    print(f"  - {archivo['zip']}: {archivo['cantidad_filas_validas']} registros, fecha más reciente: {fecha_mostrar}")
+                
+                # Seleccionar el mejor
+                mejor, razon = self.seleccionar_mejor_archivo(lista_archivos)
+                print(f"  ✔ Seleccionado: {mejor['zip']} ({razon})\n")
+                
+                archivos_a_procesar.append(mejor)
+        
+        # Procesar archivos seleccionados
+        for info in archivos_a_procesar:
             if info['tipo'] == 'compras':
                 convertidor = ConvertidorCompras()
             else:
@@ -275,9 +400,6 @@ class ConvertidorSISCONT:
                 tipo=info['tipo'],
                 empresa=info['empresa']
             )
-            
-            # Marca como generado
-            archivos_generados.add(info['identificador'])
         
         print("\n" + "=" * 60)
         print("🎉 CONVERSIÓN COMPLETADA")
@@ -324,6 +446,11 @@ class ConvertidorCompras(ConvertidorSISCONT):
         ruc_actual = nro_doc_id
         razon_actual = c[13].strip()
         ruc_actual, razon_actual = self.procesar_ruc_razon(ruc_actual, razon_actual)
+        
+        # Limpia RUC de caracteres inválidos
+        ruc_actual = ruc_actual.replace("-", "").strip()
+        if not ruc_actual or not ruc_actual.isdigit():
+            ruc_actual = "0"
         
         tip_doc_iden = self.calcular_tip_doc_iden(ruc_actual, es_ventas=False)
         tipo_doc = self.validar_tipo_doc(c[6], es_ventas=False)
@@ -474,6 +601,11 @@ class ConvertidorVentas(ConvertidorSISCONT):
         razon_actual = c[12].strip()
         ruc_actual, razon_actual = self.procesar_ruc_razon(ruc_actual, razon_actual)
         
+        # Limpia RUC de caracteres inválidos (AÑADIR ESTO)
+        ruc_actual = ruc_actual.replace("-", "").strip()
+        if not ruc_actual or not ruc_actual.isdigit():
+            ruc_actual = "0"
+        
         tip_doc_iden = self.calcular_tip_doc_iden(ruc_actual, es_ventas=True)
         tipo_doc = self.validar_tipo_doc(c[6], es_ventas=True)
         
@@ -554,6 +686,9 @@ class ConvertidorVentas(ConvertidorSISCONT):
             mensaje += f" (🗑️ {filas_descartadas} fila(s) de otro mes descartadas)"
         print(mensaje)
 
+
+        
+        
 
 if __name__ == "__main__":
     convertidor = ConvertidorSISCONT()
